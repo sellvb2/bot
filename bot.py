@@ -32,7 +32,13 @@ MAX_DUMP_10M_PERCENT = -4
 BINANCE_CONFIRM_SPIKE = 40
 BINANCE_CONFIRM_PRICE = -1
 
+SUPPORT_LOOKBACK = 30
+MAX_ENTRY_DISTANCE_PERCENT = 2.0
+
 last_alerts = {}
+binance_symbols_cache = set()
+binance_symbols_loaded_at = 0
+
 
 def send(msg, symbol=None, chat_id=None):
     if not BOT_TOKEN:
@@ -66,33 +72,64 @@ def send(msg, symbol=None, chat_id=None):
     except Exception as e:
         print("Telegram error:", e)
 
+
 def is_bad_symbol(symbol):
     bad = ["3S", "3L", "5S", "5L", "BEAR", "BULL", "DOWN", "UP"]
     return any(x in symbol for x in bad)
 
+
 def fmt(symbol):
     return symbol.replace("_", "/")
 
+
 def gate_to_binance_symbol(symbol):
     base = symbol.replace("_USDT", "")
+    return base + "USDT"
 
-    mapping = {
-        "BTC": "BTCUSDT",
-        "ETH": "ETHUSDT",
-        "BNB": "BNBUSDT",
-        "SOL": "SOLUSDT",
-        "XRP": "XRPUSDT",
-        "DOGE": "DOGEUSDT",
-        "ADA": "ADAUSDT",
-        "LINK": "LINKUSDT",
-        "AVAX": "AVAXUSDT",
-        "TON": "TONUSDT"
-    }
-
-    return mapping.get(base, base + "USDT")
 
 def direction_icon(value):
     return "🟢" if value >= 0 else "🔴"
+
+
+def safe_float(v, default=0):
+    try:
+        return float(v)
+    except:
+        return default
+
+
+def load_binance_symbols(force=False):
+    global binance_symbols_cache, binance_symbols_loaded_at
+
+    now = time.time()
+
+    if binance_symbols_cache and not force and now - binance_symbols_loaded_at < 60 * 60:
+        return binance_symbols_cache
+
+    try:
+        url = f"{BINANCE_BASE}/api/v3/exchangeInfo"
+        data = requests.get(url, timeout=20).json()
+
+        symbols = set()
+
+        for item in data.get("symbols", []):
+            if (
+                item.get("status") == "TRADING"
+                and item.get("quoteAsset") == "USDT"
+                and item.get("isSpotTradingAllowed", True)
+            ):
+                symbols.add(item.get("symbol"))
+
+        binance_symbols_cache = symbols
+        binance_symbols_loaded_at = now
+
+        print(f"Loaded Binance symbols: {len(symbols)}")
+        return symbols
+
+    except Exception as e:
+        print("Binance symbols load error:", e)
+        return binance_symbols_cache
+
 
 def strength_label(a):
     if a["binance_confirmed"] and a["p30"] >= 120:
@@ -109,6 +146,7 @@ def strength_label(a):
 
     return "⚪ ضعيف"
 
+
 def get_usdt_symbols():
     url = f"{GATE_BASE}/spot/tickers"
     data = requests.get(url, timeout=20).json()
@@ -117,12 +155,13 @@ def get_usdt_symbols():
 
     for item in data:
         pair = item.get("currency_pair", "")
-        vol = float(item.get("quote_volume", 0) or 0)
+        vol = safe_float(item.get("quote_volume", 0))
 
         if pair.endswith("_USDT") and not is_bad_symbol(pair) and vol >= MIN_24H_VOLUME_USDT:
             symbols.append(pair)
 
     return symbols
+
 
 def get_gate_klines(symbol):
     url = f"{GATE_BASE}/spot/candlesticks"
@@ -133,8 +172,17 @@ def get_gate_klines(symbol):
     }
     return requests.get(url, params=params, timeout=15).json()
 
+
 def get_binance_klines(symbol):
     b_symbol = gate_to_binance_symbol(symbol)
+
+    available_symbols = load_binance_symbols()
+
+    if available_symbols and b_symbol not in available_symbols:
+        return {
+            "status": "not_listed",
+            "data": None
+        }
 
     url = f"{BINANCE_BASE}/api/v3/klines"
     params = {
@@ -143,12 +191,28 @@ def get_binance_klines(symbol):
         "limit": 120
     }
 
-    r = requests.get(url, params=params, timeout=10)
+    try:
+        r = requests.get(url, params=params, timeout=10)
 
-    if r.status_code != 200:
-        return None
+        if r.status_code != 200:
+            print(f"Binance API error {b_symbol}: {r.status_code} {r.text}")
+            return {
+                "status": "api_error",
+                "data": None
+            }
 
-    return r.json()
+        return {
+            "status": "ok",
+            "data": r.json()
+        }
+
+    except Exception as e:
+        print(f"Binance request error {b_symbol}: {e}")
+        return {
+            "status": "api_error",
+            "data": None
+        }
+
 
 def can_alert(symbol, alert_type):
     key = f"{symbol}_{alert_type}"
@@ -164,23 +228,46 @@ def can_alert(symbol, alert_type):
 
     return False
 
-def analyze_binance(symbol):
-    data = get_binance_klines(symbol)
 
-    if not isinstance(data, list) or len(data) < 120:
+def analyze_binance(symbol):
+    result = get_binance_klines(symbol)
+    status = result["status"]
+    data = result["data"]
+
+    if status == "not_listed":
         return {
             "available": False,
+            "api_error": False,
             "confirmed": False,
             "p30": None,
             "price_change_10m": None
         }
 
-    vol30 = sum(float(x[7]) for x in data[-30:])
-    prev30 = sum(float(x[7]) for x in data[-60:-30])
+    if status == "api_error":
+        return {
+            "available": True,
+            "api_error": True,
+            "confirmed": False,
+            "p30": None,
+            "price_change_10m": None
+        }
+
+    if not isinstance(data, list) or len(data) < 120:
+        return {
+            "available": True,
+            "api_error": True,
+            "confirmed": False,
+            "p30": None,
+            "price_change_10m": None
+        }
+
+    vol30 = sum(safe_float(x[7]) for x in data[-30:])
+    prev30 = sum(safe_float(x[7]) for x in data[-60:-30])
 
     if vol30 <= 0 or prev30 <= 0:
         return {
             "available": True,
+            "api_error": False,
             "confirmed": False,
             "p30": 0,
             "price_change_10m": 0
@@ -188,8 +275,8 @@ def analyze_binance(symbol):
 
     p30 = ((vol30 - prev30) / prev30) * 100
 
-    price_now = float(data[-1][4])
-    price_10 = float(data[-10][4])
+    price_now = safe_float(data[-1][4])
+    price_10 = safe_float(data[-10][4])
 
     price_change_10m = ((price_now - price_10) / price_10) * 100 if price_10 > 0 else 0
 
@@ -200,10 +287,69 @@ def analyze_binance(symbol):
 
     return {
         "available": True,
+        "api_error": False,
         "confirmed": confirmed,
         "p30": p30,
         "price_change_10m": price_change_10m
     }
+
+
+def calculate_support_30m(data):
+    candles = data[-SUPPORT_LOOKBACK:]
+
+    lows = []
+
+    for x in candles:
+        try:
+            low = safe_float(x[4])
+            if low > 0:
+                lows.append(low)
+        except:
+            continue
+
+    if not lows:
+        return None
+
+    return min(lows)
+
+
+def trade_plan(a):
+    current_price = a["price"]
+    support = a["support_30m"]
+
+    if not support or support <= 0:
+        entry = current_price
+    else:
+        entry = support
+
+    stop_loss = entry * 0.985
+    target1 = entry * 1.02
+    target2 = entry * 1.04
+
+    risk = entry - stop_loss
+    reward = target1 - entry
+    rr = reward / risk if risk > 0 else 0
+
+    distance = ((current_price - entry) / entry) * 100 if entry > 0 else 0
+
+    if distance <= 0.5:
+        entry_status = "✅ السعر قريب من الدعم"
+    elif distance <= MAX_ENTRY_DISTANCE_PERCENT:
+        entry_status = "🟡 مقبول لكن الأفضل انتظار نزول بسيط"
+    else:
+        entry_status = "⏳ السعر بعيد عن الدعم — لا تدخل ماركت"
+
+    return {
+        "entry": entry,
+        "support": support,
+        "stop_loss": stop_loss,
+        "target1": target1,
+        "target2": target2,
+        "rr": rr,
+        "distance": distance,
+        "entry_status": entry_status
+    }
+
 
 def analyze(symbol):
     if is_bad_symbol(symbol):
@@ -216,11 +362,11 @@ def analyze(symbol):
 
     data = sorted(data, key=lambda x: int(x[0]))
 
-    vol30 = sum(float(x[1]) for x in data[-30:])
-    prev30 = sum(float(x[1]) for x in data[-60:-30])
+    vol30 = sum(safe_float(x[1]) for x in data[-30:])
+    prev30 = sum(safe_float(x[1]) for x in data[-60:-30])
 
-    vol60 = sum(float(x[1]) for x in data[-60:])
-    prev60 = sum(float(x[1]) for x in data[-120:-60])
+    vol60 = sum(safe_float(x[1]) for x in data[-60:])
+    prev60 = sum(safe_float(x[1]) for x in data[-120:-60])
 
     if vol30 <= 0 or prev30 <= 0 or vol60 <= 0 or prev60 <= 0:
         return None
@@ -234,9 +380,9 @@ def analyze(symbol):
     if p30 > MAX_VOLUME_SPIKE_PERCENT or p60 > MAX_VOLUME_SPIKE_PERCENT:
         return None
 
-    price = float(data[-1][2])
-    price_10 = float(data[-10][2])
-    price_30 = float(data[-30][2])
+    price = safe_float(data[-1][2])
+    price_10 = safe_float(data[-10][2])
+    price_30 = safe_float(data[-30][2])
 
     if price <= 0 or price_10 <= 0 or price_30 <= 0:
         return None
@@ -244,7 +390,6 @@ def analyze(symbol):
     price_change_10m = ((price - price_10) / price_10) * 100
     price_change_30m = ((price - price_30) / price_30) * 100
 
-    # Pump & Dump filter
     if price_change_10m <= MAX_DUMP_10M_PERCENT:
         return None
 
@@ -259,6 +404,8 @@ def analyze(symbol):
 
     if abs(price_change_10m) < 0.2 and p30 < 80:
         return None
+
+    support_30m = calculate_support_30m(data)
 
     binance = analyze_binance(symbol)
 
@@ -289,43 +436,52 @@ def analyze(symbol):
         "vol_diff30": vol30 - prev30,
         "vol_diff60": vol60 - prev60,
         "score": score,
+        "support_30m": support_30m,
         "binance_available": binance["available"],
+        "binance_api_error": binance["api_error"],
         "binance_confirmed": binance["confirmed"],
         "binance_p30": binance["p30"],
         "binance_price_change_10m": binance["price_change_10m"]
     }
 
-def trade_plan(a):
-    entry = a["price"]
-
-    stop_loss = entry * 0.985
-    target1 = entry * 1.02
-    target2 = entry * 1.04
-
-    risk = entry - stop_loss
-    reward = target1 - entry
-    rr = reward / risk if risk > 0 else 0
-
-    return {
-        "entry": entry,
-        "stop_loss": stop_loss,
-        "target1": target1,
-        "target2": target2,
-        "rr": rr
-    }
 
 def binance_line(a):
+    if a["binance_api_error"]:
+        return "⚠️ Binance: <b>موجودة غالبًا لكن فشل الفحص مؤقتًا</b>"
+
     if not a["binance_available"]:
-        return "🟠 Binance: <b>العملة غير موجودة — تم إرسال الإشارة عادي</b>"
+        return "🟠 Binance: <b>العملة غير مدرجة على Binance Spot — تم إرسال الإشارة عادي</b>"
 
     if a["binance_confirmed"]:
         return f"""✅ Binance Confirmed:
 • Spike: <b>{a['binance_p30']:.2f}%</b>
 • 10د: <b>{a['binance_price_change_10m']:.2f}%</b>"""
 
-    return f"""⚠️ Binance غير مؤكد:
+    return f"""⚠️ Binance موجودة لكن غير مؤكدة:
 • Spike: <b>{a['binance_p30']:.2f}%</b>
 • 10د: <b>{a['binance_price_change_10m']:.2f}%</b>"""
+
+
+def trade_plan_text(a, full=True):
+    plan = trade_plan(a)
+
+    if full:
+        return f"""🎯 <b>خطة الصفقة المحتملة - دعم 30د</b>
+📌 دعم 30د: <b>${plan['support']:.6f}</b>
+🟢 Entry: <b>${plan['entry']:.6f}</b>
+📍 بُعد السعر عن الدخول: <b>{plan['distance']:.2f}%</b>
+🛑 Stop Loss: <b>${plan['stop_loss']:.6f}</b>
+🎯 Target 1: <b>${plan['target1']:.6f}</b>
+🚀 Target 2: <b>${plan['target2']:.6f}</b>
+⚖️ R/R: <b>{plan['rr']:.2f}</b>
+{plan['entry_status']}"""
+
+    return f"""👀 <b>منطقة مراقبة</b>
+📌 دعم 30د: <b>${plan['support']:.6f}</b>
+🟢 دخول أفضل قرب: <b>${plan['entry']:.6f}</b>
+📍 بُعد السعر: <b>{plan['distance']:.2f}%</b>
+{plan['entry_status']}"""
+
 
 def msg30(a):
     icon = direction_icon(a["price_change_30m"])
@@ -343,7 +499,12 @@ def msg30(a):
 
 {binance_line(a)}
 
-⭐ قوة الإشارة: <b>{strength}</b>"""
+⭐ قوة الإشارة: <b>{strength}</b>
+
+{trade_plan_text(a, full=False)}
+
+⚠️ هذه مراقبة وليست صفقة مؤكدة."""
+
 
 def msg60(a):
     icon = direction_icon(a["price_change_30m"])
@@ -361,11 +522,15 @@ def msg60(a):
 
 {binance_line(a)}
 
-⭐ قوة الإشارة: <b>{strength}</b>"""
+⭐ قوة الإشارة: <b>{strength}</b>
+
+{trade_plan_text(a, full=False)}
+
+⚠️ هذه مراقبة وليست صفقة مؤكدة."""
+
 
 def pump(a):
     strength = strength_label(a)
-    plan = trade_plan(a)
 
     return f"""🔥🚀 <b>تنبيه ضخ قوي</b>
 <b>{a['pair']}</b> على Gate.io
@@ -383,18 +548,13 @@ def pump(a):
 
 ⭐ قوة الإشارة: <b>{strength}</b>
 
-🎯 <b>خطة الصفقة المحتملة</b>
-🟢 Entry: <b>${plan['entry']:.6f}</b>
-🛑 Stop Loss: <b>${plan['stop_loss']:.6f}</b>
-🎯 Target 1: <b>${plan['target1']:.6f}</b>
-🚀 Target 2: <b>${plan['target2']:.6f}</b>
-⚖️ R/R: <b>{plan['rr']:.2f}</b>
+{trade_plan_text(a, full=True)}
 
-⚠️ ليست توصية شراء مباشرة. انتظر تأكيد الشارت."""
+⚠️ ليست توصية شراء مباشرة. لا تدخل ماركت إذا السعر بعيد عن الدعم."""
+
 
 def early_pump(a):
     strength = strength_label(a)
-    plan = trade_plan(a)
 
     return f"""👀🚀 <b>اكتشاف ضخ مبكر</b>
 <b>{a['pair']}</b> على Gate.io
@@ -412,14 +572,10 @@ def early_pump(a):
 
 ⭐ قوة الإشارة: <b>{strength}</b>
 
-🎯 <b>خطة الصفقة المحتملة</b>
-🟢 Entry: <b>${plan['entry']:.6f}</b>
-🛑 Stop Loss: <b>${plan['stop_loss']:.6f}</b>
-🎯 Target 1: <b>${plan['target1']:.6f}</b>
-🚀 Target 2: <b>${plan['target2']:.6f}</b>
-⚖️ R/R: <b>{plan['rr']:.2f}</b>
+{trade_plan_text(a, full=True)}
 
-⚠️ ليست توصية شراء مباشرة. انتظر تأكيد الشارت."""
+⚠️ ليست توصية شراء مباشرة. الأفضل انتظار رجوع السعر لمنطقة الدخول."""
+
 
 def get_alert_type(a):
     if (
@@ -446,6 +602,7 @@ def get_alert_type(a):
 
     return None
 
+
 def process_symbol(symbol):
     try:
         a = analyze(symbol)
@@ -462,8 +619,11 @@ def process_symbol(symbol):
         print(f"Error with {symbol}: {e}")
         return None
 
+
+load_binance_symbols(force=True)
+
 symbols = get_usdt_symbols()
-print(f"Loaded {len(symbols)} symbols")
+print(f"Loaded Gate symbols: {len(symbols)}")
 
 while True:
     try:
@@ -491,6 +651,7 @@ while True:
             print(
                 f"Sending {s} | Type: {alert_type} | Score: {score:.2f} | "
                 f"Gate 30m: {a['p30']:.2f}% | "
+                f"Binance available: {a['binance_available']} | "
                 f"Binance confirmed: {a['binance_confirmed']}"
             )
 
