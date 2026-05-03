@@ -8,34 +8,15 @@ CHAT_ID = os.getenv("CHAT_ID")
 TRADE_CHAT_ID = os.getenv("TRADE_CHAT_ID")
 
 GATE_BASE = "https://api.gateio.ws/api/v4"
-BINANCE_BASE = "https://api.binance.com"
 
 CHECK_EVERY_SECONDS = 5
 MAX_WORKERS = 10
-ALERT_COOLDOWN_SECONDS = 30 * 60
 MAX_ALERTS_PER_CYCLE = 5
 
 MIN_24H_VOLUME_USDT = 500000
 MIN_VOLUME_30M_USDT = 30000
 
-VOLUME_30_ALERT_PERCENT = 50
-VOLUME_60_ALERT_PERCENT = 80
-
-PUMP_PRICE_PERCENT = 1
-PUMP_VOLUME_PERCENT = 40
-
-MAX_VOLUME_SPIKE_PERCENT = 1000
-MAX_PRICE_10M_PERCENT = 12
-MAX_PRICE_30M_PERCENT = 25
-MAX_DUMP_10M_PERCENT = -4
-
-BINANCE_CONFIRM_SPIKE = 40
-BINANCE_CONFIRM_PRICE = -1
-
 SUPPORT_LOOKBACK = 30
-
-last_alerts = {}
-binance_symbols_cache = set()
 
 
 # ================= TELEGRAM =================
@@ -81,69 +62,6 @@ def safe_float(x):
         return float(x)
     except:
         return 0
-
-
-# ================= BINANCE =================
-def load_binance_symbols():
-    global binance_symbols_cache
-
-    if binance_symbols_cache:
-        return binance_symbols_cache
-
-    url = f"{BINANCE_BASE}/api/v3/exchangeInfo"
-    data = requests.get(url).json()
-
-    for s in data.get("symbols", []):
-        if s["quoteAsset"] == "USDT" and s["status"] == "TRADING":
-            binance_symbols_cache.add(s["symbol"])
-
-    return binance_symbols_cache
-
-
-def get_binance_klines(symbol):
-    b = symbol.replace("_USDT", "") + "USDT"
-
-    if b not in load_binance_symbols():
-        return None
-
-    url = f"{BINANCE_BASE}/api/v3/klines"
-    params = {"symbol": b, "interval": "1m", "limit": 120}
-
-    try:
-        r = requests.get(url, params=params, timeout=10)
-        if r.status_code != 200:
-            return None
-        return r.json()
-    except:
-        return None
-
-
-def analyze_binance(symbol):
-    data = get_binance_klines(symbol)
-
-    if not data:
-        return {"available": False, "confirmed": False}
-
-    vol30 = sum(float(x[7]) for x in data[-30:])
-    prev30 = sum(float(x[7]) for x in data[-60:-30])
-
-    if prev30 == 0:
-        return {"available": True, "confirmed": False}
-
-    p30 = ((vol30 - prev30) / prev30) * 100
-
-    price_now = float(data[-1][4])
-    price_10 = float(data[-10][4])
-    change = ((price_now - price_10) / price_10) * 100
-
-    confirmed = p30 >= BINANCE_CONFIRM_SPIKE and change >= BINANCE_CONFIRM_PRICE
-
-    return {
-        "available": True,
-        "confirmed": confirmed,
-        "p30": p30,
-        "price_change_10m": change
-    }
 
 
 # ================= GATE =================
@@ -193,28 +111,19 @@ def trade_plan(a):
     elif dist < 2:
         status = "🟡 مقبول"
     else:
-        status = "⏳ بعيد لا تدخل"
+        status = "⏳ بعيد — لا تدخل الآن"
 
     return entry, stop, t1, t2, status
 
 
-# ================= BINANCE TEXT (🔥 تم التعديل هنا) =================
-def binance_line(a):
-    if not a["binance_available"]:
-        return ""
-
-    if a["binance_confirmed"]:
-        return f"""✅ Binance Confirmed:
-• Spike: <b>{a['binance_p30']:.2f}%</b>"""
-
-    return ""
-
-
 # ================= ANALYZE =================
 def analyze(symbol):
+    if is_bad_symbol(symbol):
+        return None
+
     data = get_klines(symbol)
 
-    if len(data) < 120:
+    if not isinstance(data, list) or len(data) < 120:
         return None
 
     data = sorted(data, key=lambda x: int(x[0]))
@@ -230,14 +139,23 @@ def analyze(symbol):
     price = safe_float(data[-1][2])
     price_10 = safe_float(data[-10][2])
 
+    if price_10 == 0:
+        return None
+
     change10 = ((price - price_10) / price_10) * 100
 
-    if change10 < MAX_DUMP_10M_PERCENT:
+    # فلترة Pump & Dump بسيطة
+    if change10 < -4:
+        return None
+
+    if change10 > 12:
+        return None
+
+    # فلترة إشارات ضعيفة
+    if abs(change10) < 0.2 and p30 < 80:
         return None
 
     support = get_support(data)
-
-    b = analyze_binance(symbol)
 
     return {
         "symbol": symbol,
@@ -246,10 +164,7 @@ def analyze(symbol):
         "p30": p30,
         "vol30": vol30,
         "price_change_10m": change10,
-        "support": support,
-        "binance_available": b["available"],
-        "binance_confirmed": b["confirmed"],
-        "binance_p30": b.get("p30", 0)
+        "support": support
     }
 
 
@@ -261,16 +176,16 @@ def build_msg(a):
 <b>{a['pair']}</b>
 
 💰 السعر: <b>${a['price']:.6f}</b>
-📊 فوليوم: <b>{a['vol30']:,.0f}</b>
-🚀 ارتفاع: <b>{a['p30']:.2f}%</b>
-
-{binance_line(a)}
+📊 فوليوم 30د: <b>{a['vol30']:,.0f} USDT</b>
+🚀 ارتفاع الفوليوم: <b>{a['p30']:.2f}%</b>
+🟢 تغير 10د: <b>{a['price_change_10m']:.2f}%</b>
 
 🎯 <b>الخطة</b>
-Entry: <b>${entry:.6f}</b>
-Stop: <b>${stop:.6f}</b>
-T1: <b>${t1:.6f}</b>
-T2: <b>${t2:.6f}</b>
+📌 دعم 30د: <b>${entry:.6f}</b>
+🟢 Entry: <b>${entry:.6f}</b>
+🛑 Stop: <b>${stop:.6f}</b>
+🎯 Target 1: <b>${t1:.6f}</b>
+🚀 Target 2: <b>${t2:.6f}</b>
 
 {status}
 """
@@ -282,17 +197,27 @@ print("Loaded:", len(symbols))
 
 while True:
     try:
+        print("Scanning...")
+
         with ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
             results = list(ex.map(analyze, symbols))
 
         results = [r for r in results if r]
         results.sort(key=lambda x: x["p30"], reverse=True)
 
-        for a in results[:MAX_ALERTS_PER_CYCLE]:
+        sent = 0
+
+        for a in results:
+            if sent >= MAX_ALERTS_PER_CYCLE:
+                break
+
             msg = build_msg(a)
             send(msg, a["symbol"], TRADE_CHAT_ID)
+
+            sent += 1
             time.sleep(1)
 
+        print(f"Sent: {sent}")
         time.sleep(CHECK_EVERY_SECONDS)
 
     except Exception as e:
